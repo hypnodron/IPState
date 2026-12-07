@@ -81,6 +81,36 @@ private actor RecoverableProbe: ConnectivityChecking {
 
 @MainActor
 struct ConnectionRecoveryTests {
+    @Test func aRegularProbeCanCompleteRecoveryBeforeTheRetryTimerFires() async throws {
+        let domain = "IPStateEarlyRecoveryTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let client = RecoverableLookup()
+        let probe = SharedRecoveryProbe()
+        defer { Task { await probe.releasePending() } }
+        let sleeper = TestSleeper()
+        var now = Date(timeIntervalSince1970: 0)
+        let health = NetworkHealth(client: probe, now: { now })
+        let app = AppModel(client: client, preferences: Preferences(defaults: defaults), networkHealth: health,
+                           sleep: { try await sleeper.sleep(for: $0) })
+        defer { app.stop() }
+        app.refresh()
+        try #require(await eventually {
+            let delays = await sleeper.remainingDelays
+            return health.condition == .unreachable && delays.contains(.seconds(3))
+        })
+
+        // Let the normal probe's cooldown expire while the recovery timer still waits.
+        now = now.addingTimeInterval(30)
+        app.refresh()
+        try #require(await eventually { await probe.isWaiting })
+        await client.recover()
+        await probe.recover()
+
+        try #require(await eventually { health.condition == .online })
+        #expect(app.ipv4.ip == "203.0.113.20")
+    }
+
     @Test func aSharedRecoveryResultAlwaysTriggersAFreshAddressCheck() async throws {
         let domain = "IPStateSharedRecoveryTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!

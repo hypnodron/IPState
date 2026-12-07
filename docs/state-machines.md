@@ -74,7 +74,9 @@ Normal probe cooldown lasts 30 seconds from request start. Recovery checks bypas
 A successful address snapshot confirms a path only if its request began after the path was observed.
 The request and path use a monotonic clock for this comparison. The displayed update time still uses wall time.
 A path change, successful lookup, sleep, or shutdown invalidates pending probes. Cancelling one waiter leaves a shared probe useful.
-Each recovery continuation checks its identity. A successful shared probe still triggers a fresh address check.
+Each recovery continuation checks its phase and identity. A failed timer releases its waiting state.
+If a normal probe restores connectivity during the recovery wait, the app cancels the timer and checks both addresses.
+If a recovery check already shares the probe, its continuation starts the address checks.
 
 ## Notifications and updates
 
@@ -109,6 +111,7 @@ An untouched field never writes its displayed text back to the setting.
 `IPHistory.State` is disabled, recording, unreadable, or save failed. A failed save still keeps entries in memory.
 Clearing history removes saved entries. Opting out also stops recording and clears entries.
 Startup with history off finishes any interrupted opt-out by removing leftover saved entries.
+Startup with history on applies the saved limit to disk if an interrupted trim left extra entries.
 
 ## Remaining state
 

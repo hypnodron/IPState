@@ -91,6 +91,21 @@ struct HistoryTests {
         }
     }
 
+    @Test func startupCompletesAnInterruptedHistoryTrim() {
+        withHistory { history, defaults in
+            history.isEnabled = true
+            history.record(IPChange(oldIP: "203.0.113.1", newIP: "203.0.113.2"))
+            history.record(IPChange(oldIP: "203.0.113.2", newIP: "203.0.113.3"))
+
+            defaults.set(1, forKey: "ipHistoryLimit")
+            let restored = IPHistory(defaults: defaults)
+            #expect(restored.entries.map(\.change.newIP) == ["203.0.113.3"])
+
+            restored.retentionLimit = 2
+            #expect(IPHistory(defaults: defaults).entries == restored.entries)
+        }
+    }
+
     @Test func historyLimitIsBoundedAndDoesNotResetOnOptOut() {
         withHistory { history, defaults in
             history.retentionLimit = 0

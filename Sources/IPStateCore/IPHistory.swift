@@ -78,7 +78,12 @@ public final class IPHistory {
         state = .recording([])
         guard let data = defaults.data(forKey: Self.entriesKey) else { return }
         do {
-            state = .recording(Array(try JSONDecoder().decode([IPHistoryEntry].self, from: data).prefix(limit)))
+            let saved = try JSONDecoder().decode([IPHistoryEntry].self, from: data)
+            if saved.count > limit {
+                save(Array(saved.prefix(limit)))
+            } else {
+                state = .recording(saved)
+            }
         } catch {
             state = .unreadable
         }

@@ -45,12 +45,6 @@ final class AppModel {
             case .waiting(_, let task), .checking(_, let task): task
             }
         }
-        var requestID: UUID? {
-            switch self {
-            case .idle: nil
-            case .waiting(let id, _), .checking(let id, _): id
-            }
-        }
     }
 
     private enum RefreshSchedule {
@@ -377,22 +371,37 @@ final class AppModel {
             cancelRecoveryCheck()
             return
         }
-        // A normal refresh may share the successful probe. Let its recovery continuation refresh the addresses.
-        if networkHealth.condition == .lookupUnavailable, recoveryState.task != nil { return }
-        guard networkHealth.condition == .unreachable else {
+        switch (networkHealth.condition, recoveryState) {
+        case (.lookupUnavailable, .waiting):
+            cancelRecoveryCheck()
+            refresh()
+            return
+        case (.lookupUnavailable, .checking):
+            // The active recovery check may share this probe and owns the fresh lookup.
+            return
+        case (.unreachable, .idle):
+            break
+        case (.unreachable, _):
+            return
+        default:
             cancelRecoveryCheck()
             return
         }
-        guard case .idle = recoveryState else { return }
         let request = UUID()
         let task = Task { [weak self, sleep] in
-            do { try await sleep(.seconds(3)) }
-            catch { return }
-            guard let self, !Task.isCancelled,
-                  case .waiting(let current, let task) = recoveryState, current == request else { return }
+            do {
+                try await sleep(.seconds(3))
+                try Task.checkCancellation()
+            } catch {
+                if let self, case .waiting(let current, _) = recoveryState, current == request {
+                    recoveryState = .idle
+                }
+                return
+            }
+            guard let self, case .waiting(let current, let task) = recoveryState, current == request else { return }
             recoveryState = .checking(id: request, task: task)
             let recovered = await networkHealth.checkRecovery()
-            guard !Task.isCancelled, recoveryState.requestID == request else { return }
+            guard !Task.isCancelled, case .checking(let current, _) = recoveryState, current == request else { return }
             recoveryState = .idle
             if recovered || networkHealth.condition == .lookupUnavailable { refresh() }
             else { scheduleRecoveryCheck() }
