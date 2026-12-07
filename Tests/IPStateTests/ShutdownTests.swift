@@ -8,6 +8,21 @@ import IPStateTestSupport
 struct ShutdownTests {
     enum PendingResponse: CaseIterable { case address, location }
 
+    @Test func shutdownRejectsManualRefreshAndIntervalChanges() async throws {
+        try await withAppScenario { scenario in
+            scenario.app.stop()
+            try #require(await eventually { await scenario.sleeper.pendingCount == 0 })
+            let calls = await scenario.client.calls
+            scenario.app.preferences.interval = .oneMinute
+            scenario.app.refresh()
+            // Give queued refresh tasks an execution turn before checking their effects.
+            let barrier = Task { @MainActor in await Task.yield() }
+            try #require(await taskCompletes(barrier))
+            #expect(await scenario.client.calls == calls)
+            #expect(await scenario.sleeper.pendingCount == 0)
+        }
+    }
+
     @Test(arguments: PendingResponse.allCases)
     func stoppingRejectsLateResponsesAndCancelsArmedTimers(response: PendingResponse) async throws {
         try await withAppScenario { scenario in

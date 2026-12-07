@@ -1,0 +1,89 @@
+# State machines
+
+IP State uses local enums to describe workflow states. State payloads own their request identities and active tasks.
+The existing observable properties remain projections of these states, so the menu and settings retain their behavior.
+
+## App lifetime
+
+`AppModel.LifecycleState` owns the process lifecycle:
+
+```mermaid
+stateDiagram-v2
+    [*] --> notStarted
+    notStarted --> awake: start
+    awake --> sleeping: sleep
+    sleeping --> sleeping: sleep
+    sleeping --> awake: wake
+    awake --> awake: wake
+    notStarted --> stopped: stop
+    awake --> stopped: stop
+    sleeping --> stopped: stop
+    stopped --> [*]
+```
+
+- Start is accepted once. Shutdown is terminal.
+- Manual refresh can run before platform monitoring starts.
+- Sleep and shutdown block new refreshes, timers, and recovery checks.
+- Sleep and wake reset the connection-alert baseline.
+- Platform events received during sleep can update the path, but cannot start lookups.
+
+`SystemAppLifecycleMonitor.State` owns native resources: `notStarted → monitoring → stopped`.
+Only `monitoring` owns a path monitor and workspace observers. Queued callbacks check this state before delivery.
+Repeated start calls cannot register duplicate observers. Stop also rejects callbacks already queued on the main actor.
+
+## Address and location checks
+
+`IPMonitor.AddressState` separates activity from result freshness:
+
+| State | Meaning | Accepted transitions |
+| --- | --- | --- |
+| `idle(freshness)` | No address request is active | Refresh or offline |
+| `refreshing(id, freshness)` | One request owns address completion | Success, failure, replacement, cancellation, or offline |
+| `offline` | No network path; the retained result is stale | Reconnect to idle |
+
+Success makes the retained result current. Failure preserves its data and marks it stale.
+Cancellation returns to idle without inventing a new result. Only the matching request can finish a refresh.
+Callbacks can cancel a refresh synchronously; its identity is checked again before further state changes.
+
+`IPMonitor.LocationState` is independent: `idle ↔ resolving(address, id, task)`.
+Unchanged-address polls share that request. A changed IP cancels it; obsolete completions cannot update another IP's location.
+Each detected change retains its own pending alert until enrichment finishes or cancellation supplies a cached fallback.
+
+`IPLocationCache.Lookup` classifies a cache read as `fresh(location)`, `stale(location)`, or `missing`.
+Entries become stale after 24 hours and expire after seven days. Expiry removes them; stale entries remain visible during revalidation.
+
+## Connectivity and recovery
+
+`NetworkCondition` remains the user-facing state: checking, online, offline, unreachable, or lookup unavailable.
+Private states describe the evidence and work behind it:
+
+| Owner | States | Transition rule |
+| --- | --- | --- |
+| `NetworkHealth.PathState` | Unknown, available, unavailable | An unavailable path blocks probes and successful lookup callbacks |
+| `NetworkHealth.ProbeState` | Idle, running, cooldown | Concurrent callers share a probe; matching completion starts cooldown |
+| `NetworkHealth.ConnectionBaseline` | Unknown, reachable, unreachable | The first confirmed state is silent; later changes produce one alert |
+| `AppModel.RecoveryState` | Idle, waiting, checking | An unreachable connection schedules a three-second wait, then a recovery probe |
+
+Normal probe cooldown lasts 30 seconds from request start. Recovery checks bypass cooldown while the Internet remains unreachable.
+A path change, successful lookup, sleep, or shutdown invalidates pending probes. Cancelling one waiter leaves a shared probe useful.
+Each recovery continuation checks its identity. A successful shared probe still triggers a fresh address check.
+
+## Notifications and updates
+
+`AlertQueue.State` is idle or delivering. Its delivering state owns the current queue tail and its identity.
+New deliveries wait for that tail. Cancellation propagates through queued predecessors, then returns the queue to idle.
+An older completion cannot clear a replacement queue. IP alerts and connection alerts use separate queues.
+
+`NotificationService.TestState` moves from idle to sending, then to sent, permission required, or failed.
+Cancellation returns an unfinished test to idle. Duplicate tests are ignored during sending; completed and failed tests allow retries.
+The button state and result message derive from this one value.
+
+`AppUpdater.StartupState` is not started, started, or failed. A failed start can retry; a successful start cannot repeat.
+Sparkle owns the remaining update workflow. macOS owns notification authorization, represented by `UNAuthorizationStatus`.
+
+## Remaining state
+
+The scan also covered preferences, history, menu formatting, settings, provider fallbacks, and release scripts.
+Independent preferences, saved records, parser accumulators, and task handles used only for cancellation remain ordinary data.
+SwiftUI owns field focus. AppKit frame-restoration and reentrancy flags remain local guards.
+Provider fallbacks are sequential request loops; release scripts and Actions already express their steps directly.

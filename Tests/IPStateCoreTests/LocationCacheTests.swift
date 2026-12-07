@@ -27,6 +27,26 @@ private actor CachedLookup: IPLookingUp {
 
 @MainActor
 struct LocationCacheTests {
+    @Test func cacheFreshnessBoundariesRevalidateThenExpireTheStoredLocation() {
+        let storedAt = Date()
+        var now = storedAt
+        let cache = IPLocationCache(now: { now })
+        let location = IPLocation(countryCode: "NL", city: "Amsterdam")
+        cache.store(location, for: "203.0.113.10")
+        now = storedAt.addingTimeInterval(86_399)
+        #expect(cache.location(for: "203.0.113.10") == location)
+        #expect(!cache.needsRefresh(for: "203.0.113.10"))
+        now = storedAt.addingTimeInterval(86_400)
+        #expect(cache.location(for: "203.0.113.10") == location)
+        #expect(cache.needsRefresh(for: "203.0.113.10"))
+        now = storedAt.addingTimeInterval(604_800)
+        #expect(cache.location(for: "203.0.113.10") == nil)
+        #expect(cache.needsRefresh(for: "203.0.113.10"))
+        // Expiry removes the entry; a clock correction must not resurrect it.
+        now = storedAt
+        #expect(cache.location(for: "203.0.113.10") == nil)
+    }
+
     @Test func failedRevalidationKeepsTheExactIPsCachedLocationForItsAlert() async throws {
         var now = Date()
         let cache = IPLocationCache(now: { now })

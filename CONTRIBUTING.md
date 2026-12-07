@@ -20,6 +20,8 @@ Never change a contributor's VPN, Wi-Fi, DNS, or routing to verify a change. Ask
 Keep lookup and change-detection behavior in `Sources/IPStateCore`, with regression tests for meaningful behavior changes.
 Use `com.hypnodron.IPState` as the bundle identifier and `IPStateSettings` for settings.
 
+See [State machines](docs/state-machines.md) for lifecycle, lookup, connectivity, and alert transitions.
+
 For interface changes, inspect the actual app at its minimum window size and in light and dark appearances.
 For icon changes, inspect the compiled Icon Composer asset in Finder. A raw PNG preview alone is insufficient.
 

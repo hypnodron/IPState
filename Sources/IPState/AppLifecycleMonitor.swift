@@ -11,33 +11,52 @@ protocol AppLifecycleMonitoring: AnyObject {
 
 @MainActor
 final class SystemAppLifecycleMonitor: AppLifecycleMonitoring {
-    private let pathMonitor = NWPathMonitor()
-    private var observers: [NSObjectProtocol] = []
+    private enum State {
+        case notStarted
+        case monitoring(path: NWPathMonitor, observers: [NSObjectProtocol])
+        case stopped
+    }
+
+    private var state = State.notStarted
+    private let center: NotificationCenter
+
+    init(center: NotificationCenter = NSWorkspace.shared.notificationCenter) { self.center = center }
 
     func start(networkChanged: @escaping @MainActor (Bool) -> Void,
                willSleep: @escaping @MainActor () -> Void,
                didWake: @escaping @MainActor (Bool) -> Void) {
-        pathMonitor.pathUpdateHandler = { path in
+        guard case .notStarted = state else { return }
+        let pathMonitor = NWPathMonitor()
+        pathMonitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
-            Task { @MainActor in networkChanged(online) }
+            Task { @MainActor [weak self] in
+                guard let self, case .monitoring = state else { return }
+                networkChanged(online)
+            }
         }
-        pathMonitor.start(queue: DispatchQueue(label: "com.hypnodron.IPState.network"))
-        let center = NSWorkspace.shared.notificationCenter
-        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in willSleep() }
+        var observers: [NSObjectProtocol] = []
+        observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, case .monitoring = state else { return }
+                willSleep()
+            }
         })
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, case .monitoring(let pathMonitor, _) = state else { return }
                 didWake(pathMonitor.currentPath.status == .satisfied)
             }
         })
+        state = .monitoring(path: pathMonitor, observers: observers)
+        pathMonitor.start(queue: DispatchQueue(label: "com.hypnodron.IPState.network"))
     }
 
     func stop() {
+        let previous = state
+        state = .stopped
+        guard case .monitoring(let pathMonitor, let observers) = previous else { return }
+        pathMonitor.pathUpdateHandler = nil
         pathMonitor.cancel()
-        let center = NSWorkspace.shared.notificationCenter
         for observer in observers { center.removeObserver(observer) }
-        observers.removeAll()
     }
 }

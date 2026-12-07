@@ -100,6 +100,26 @@ private actor SupersedingLookup: IPLookingUp {
 
 @MainActor
 struct MonitorTests {
+    @Test func goingOfflineWhileFinishingAnOlderAlertInvalidatesTheNewAddress() async throws {
+        let client = LookupFixture()
+        defer { Task { await client.releaseCountry() } }
+        let monitor = IPMonitor(client: client)
+        defer { monitor.onChangeWithLocation = nil; monitor.cancelRefresh() }
+        await monitor.refresh()
+        await client.configure(ip: "203.0.113.20")
+        await client.blockNextCountry()
+        await monitor.refreshAddress()
+        try #require(await eventually { await client.isWaitingForCountry })
+        monitor.onChangeWithLocation = { _, _ in monitor.setOffline(true) }
+        await client.configure(ip: "203.0.113.30")
+        await monitor.refreshAddress()
+        #expect(monitor.isOffline)
+        #expect(monitor.isStale)
+        #expect(!monitor.isRefreshing)
+        #expect(monitor.ip == "203.0.113.20")
+        await client.releaseCountry()
+    }
+
     @Test func anObsoleteCancelledRefreshCannotCancelTheNewIPsLocation() async throws {
         let client = SupersedingLookup()
         defer { Task { await client.releasePending() } }

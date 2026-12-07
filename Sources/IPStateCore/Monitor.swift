@@ -49,13 +49,54 @@ public enum RefreshInterval: Int, CaseIterable, Sendable {
 
 @MainActor @Observable
 public final class IPMonitor {
+    private enum Freshness { case current, stale }
+
+    private enum AddressState {
+        case idle(Freshness)
+        case refreshing(id: UUID, freshness: Freshness)
+        case offline
+
+        var freshness: Freshness {
+            switch self {
+            case .idle(let freshness), .refreshing(_, let freshness): freshness
+            case .offline: .stale
+            }
+        }
+
+        var requestID: UUID? {
+            if case .refreshing(let id, _) = self { return id }
+            return nil
+        }
+    }
+
+    private enum LocationState {
+        case idle
+        case resolving(address: String, id: UUID, task: Task<Void, Never>)
+
+        var address: String? {
+            if case .resolving(let address, _, _) = self { return address }
+            return nil
+        }
+        var requestID: UUID? {
+            if case .resolving(_, let id, _) = self { return id }
+            return nil
+        }
+        var task: Task<Void, Never>? {
+            if case .resolving(_, _, let task) = self { return task }
+            return nil
+        }
+    }
+
     public let family: IPFamily
     public private(set) var ip: String?
     public private(set) var countryCode: String?
     public private(set) var city: String?
-    public private(set) var isStale = true
-    public private(set) var isOffline = false
-    public private(set) var isRefreshing = false
+    public var isStale: Bool { addressState.freshness == .stale }
+    public var isOffline: Bool {
+        if case .offline = addressState { return true }
+        return false
+    }
+    public var isRefreshing: Bool { addressState.requestID != nil }
     public private(set) var lastSuccess: Date?
     public private(set) var failureCount = 0
     public private(set) var lastError: String?
@@ -66,12 +107,10 @@ public final class IPMonitor {
     public var onChangeWithLocation: (@MainActor (IPChange, IPLocation?) -> Void)?
 
     @ObservationIgnored private let client: any IPLookingUp
-    @ObservationIgnored private var generation = 0
+    private var addressState = AddressState.idle(.stale)
     @ObservationIgnored private let locationCache: IPLocationCache
     @ObservationIgnored private var pendingLocatedChange: IPChange?
-    @ObservationIgnored private var locationTask: Task<Void, Never>?
-    @ObservationIgnored private var locationAddress: String?
-    @ObservationIgnored private var locationGeneration = 0
+    @ObservationIgnored private var locationState = LocationState.idle
 
     public init(client: any IPLookingUp, family: IPFamily = .ipv4, locationCache: IPLocationCache = IPLocationCache()) {
         self.client = client
@@ -94,24 +133,23 @@ public final class IPMonitor {
 
     private func fetchAddress() async -> Task<Void, Never>? {
         guard !isOffline else { return nil }
-        generation += 1
-        let request = generation
-        isRefreshing = true
+        let request = UUID()
+        addressState = .refreshing(id: request, freshness: addressState.freshness)
         defer {
-            if request == generation {
-                isRefreshing = false
+            if case .refreshing(let current, let freshness) = addressState, current == request {
+                addressState = .idle(freshness)
             }
         }
 
         let address: String
         do {
             let result = try await (family == .ipv4 ? client.publicIPv4() : client.publicIPv6())
-            guard request == generation, !Task.isCancelled else { return nil }
+            guard addressState.requestID == request, !Task.isCancelled else { return nil }
             guard let normalized = normalizedIPAddress(result, family: family) else { throw LookupError.invalidAddress }
             address = normalized
         } catch {
-            guard request == generation, !Task.isCancelled else { return nil }
-            isStale = true
+            guard addressState.requestID == request, !Task.isCancelled else { return nil }
+            addressState = .refreshing(id: request, freshness: .stale)
             failureCount += 1
             lastError = error.localizedDescription
             return nil
@@ -121,12 +159,13 @@ public final class IPMonitor {
         if previous != address {
             cancelLocation()
             completeLocatedChange()
+            guard addressState.requestID == request, !Task.isCancelled else { return nil }
         }
         ip = address
-        let cached = locationCache.location(for: address)
-        countryCode = cached?.countryCode
-        city = cached?.city
-        isStale = false
+        let cached = locationCache.lookup(for: address)
+        countryCode = cached.location?.countryCode
+        city = cached.location?.city
+        addressState = .refreshing(id: request, freshness: .current)
         lastSuccess = Date()
         failureCount = 0
         lastError = nil
@@ -138,25 +177,24 @@ public final class IPMonitor {
             onChange?(change)
         }
 
-        guard request == generation, !Task.isCancelled else { return nil }
+        guard addressState.requestID == request, !Task.isCancelled else { return nil }
         onAddressResolved?()
-        guard request == generation, !Task.isCancelled else { return nil }
-        if locationCache.needsRefresh(for: address) {
-            if locationAddress != address { startLocation(for: address) }
-        } else {
+        guard addressState.requestID == request, !Task.isCancelled else { return nil }
+        switch cached {
+        case .missing, .stale:
+            if locationState.address != address { startLocation(for: address) }
+        case .fresh:
             completeLocatedChange()
         }
-        return locationTask
+        return locationState.task
     }
 
     private func startLocation(for address: String) {
-        locationGeneration += 1
-        let request = locationGeneration
-        locationAddress = address
-        locationTask = Task { [weak self, client] in
+        let request = UUID()
+        let task = Task { [weak self, client] in
             do {
                 let location = try await client.location(for: address)
-                guard let self, request == locationGeneration else { return }
+                guard let self, locationState.requestID == request else { return }
                 if !Task.isCancelled {
                     if let code = normalizedCountryCode(location.countryCode) {
                         let normalized = IPLocation(countryCode: code, city: location.city)
@@ -168,30 +206,26 @@ public final class IPMonitor {
                     }
                 }
             } catch {
-                guard let self, request == locationGeneration else { return }
+                guard let self, locationState.requestID == request else { return }
                 if !Task.isCancelled { lastLocationError = "Location lookup failed. Try Refresh Now." }
             }
-            guard let self, request == locationGeneration else { return }
-            locationTask = nil
-            locationAddress = nil
+            guard let self, locationState.requestID == request else { return }
+            locationState = .idle
             completeLocatedChange()
         }
+        locationState = .resolving(address: address, id: request, task: task)
     }
 
     private func cancelLocation() {
-        locationGeneration += 1
-        locationTask?.cancel()
-        locationTask = nil
-        locationAddress = nil
+        locationState.task?.cancel()
+        locationState = .idle
     }
 
     public func cancelRefresh(markStale: Bool = false) {
         // Finish interrupted changes with their own cached data instead of dropping alerts.
         completeLocatedChange()
-        generation += 1
         cancelLocation()
-        isRefreshing = false
-        if markStale { isStale = true }
+        if !isOffline { addressState = .idle(markStale ? .stale : addressState.freshness) }
     }
 
     private func completeLocatedChange() {
@@ -201,11 +235,12 @@ public final class IPMonitor {
     }
 
     public func setOffline(_ offline: Bool) {
-        isOffline = offline
         failureCount = 0
         if offline {
+            addressState = .offline
             cancelRefresh()
-            isStale = true
+        } else if isOffline {
+            addressState = .idle(.stale)
         }
     }
 }

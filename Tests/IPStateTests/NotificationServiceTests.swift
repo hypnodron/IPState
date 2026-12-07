@@ -9,6 +9,33 @@ import IPStateCore
 struct NotificationServiceTests {
     private let change = IPChange(oldIP: "203.0.113.10", newIP: "203.0.113.20")
 
+    @Test func aTestInProgressRejectsDuplicatesAndAFailedTestCanBeRetried() async throws {
+        let center = TestNotificationCenter()
+        center.pauseStatus = true
+        let service = NotificationService(center: center)
+        let info = IPNotificationInfo(ip: "203.0.113.20", family: .ipv4, location: nil)
+        let first = Task { await service.sendTest(info) }
+        defer { first.cancel(); center.pauseStatus = false; center.resumeStatus() }
+        try #require(await eventually { center.statusWaiting })
+        #expect(service.isSendingTest)
+        #expect(service.testResult == nil)
+        await service.sendTest(IPNotificationInfo(ip: "203.0.113.30", family: .ipv4, location: nil))
+        #expect(center.requests.isEmpty)
+        center.resumeStatus()
+        try #require(await taskCompletes(first))
+        #expect(center.requests.count == 1)
+        #expect(center.requests.first?.content.body == "203.0.113.20")
+        #expect(service.testState == .sent)
+        center.deliveryFails = true
+        await service.sendTest(info)
+        #expect(service.testResult?.contains("Could not send") == true)
+        #expect(!service.isSendingTest)
+        center.deliveryFails = false
+        await service.sendTest(info)
+        #expect(service.testState == .sent)
+        #expect(center.requests.count == 2)
+    }
+
     @Test func anAuthorizationFailureIsVisibleWithoutSendingAnAlert() async {
         let center = TestNotificationCenter()
         center.status = .notDetermined

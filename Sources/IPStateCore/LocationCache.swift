@@ -2,6 +2,17 @@ import Foundation
 
 @MainActor
 public final class IPLocationCache {
+    enum Lookup {
+        case missing, fresh(IPLocation), stale(IPLocation)
+
+        var location: IPLocation? {
+            switch self {
+            case .missing: nil
+            case .fresh(let location), .stale(let location): location
+            }
+        }
+    }
+
     private struct Entry: Codable {
         let countryCode: String
         let city: String?
@@ -26,19 +37,22 @@ public final class IPLocationCache {
     }
 
     public func location(for ip: String) -> IPLocation? {
-        guard let address = normalizedIPAddress(ip), let entry = entries[address] else { return nil }
-        guard isRetained(entry) else {
+        lookup(for: ip).location
+    }
+
+    func lookup(for ip: String) -> Lookup {
+        guard let address = normalizedIPAddress(ip), let entry = entries[address] else { return .missing }
+        let result = classify(entry)
+        if case .missing = result {
             entries.removeValue(forKey: address)
             persist()
-            return nil
         }
-        return IPLocation(countryCode: entry.countryCode, city: entry.city)
+        return result
     }
 
     public func needsRefresh(for ip: String) -> Bool {
-        guard let address = normalizedIPAddress(ip), location(for: address) != nil,
-              let entry = entries[address] else { return true }
-        return now().timeIntervalSince(entry.storedAt) >= Self.refreshAge
+        if case .fresh = lookup(for: ip) { return false }
+        return true
     }
 
     public func store(_ location: IPLocation, for ip: String) {
@@ -48,13 +62,20 @@ public final class IPLocationCache {
         persist()
     }
 
-    private func isRetained(_ entry: Entry) -> Bool {
+    private func classify(_ entry: Entry) -> Lookup {
         let age = now().timeIntervalSince(entry.storedAt)
-        return age >= -1 && age < Self.maximumAge && normalizedCountryCode(entry.countryCode) == entry.countryCode
+        guard age >= -1, age < Self.maximumAge,
+              normalizedCountryCode(entry.countryCode) == entry.countryCode else { return .missing }
+        let location = IPLocation(countryCode: entry.countryCode, city: entry.city)
+        return age < Self.refreshAge ? .fresh(location) : .stale(location)
     }
 
     private func prune() {
-        entries = entries.filter { normalizedIPAddress($0.key) == $0.key && isRetained($0.value) }
+        entries = entries.filter {
+            guard normalizedIPAddress($0.key) == $0.key else { return false }
+            if case .missing = classify($0.value) { return false }
+            return true
+        }
         if entries.count > 100 {
             let oldest = entries.sorted { $0.value.storedAt < $1.value.storedAt }.prefix(entries.count - 100)
             for entry in oldest { entries.removeValue(forKey: entry.key) }

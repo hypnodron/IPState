@@ -1,9 +1,49 @@
+import Foundation
 import Observation
 import ServiceManagement
 import IPStateCore
 
 @MainActor @Observable
 final class AppModel {
+    private enum LifecycleState {
+        case notStarted, awake, sleeping, stopped
+
+        enum Event { case start, sleep, wake, stop }
+
+        var acceptsEvents: Bool { self == .awake || self == .sleeping }
+        // Manual refresh is allowed before lifecycle monitoring starts.
+        var allowsWork: Bool { self == .notStarted || self == .awake }
+
+        mutating func transition(on event: Event) -> Bool {
+            switch (self, event) {
+            case (.notStarted, .start), (.awake, .wake), (.sleeping, .wake): self = .awake
+            case (.awake, .sleep), (.sleeping, .sleep): self = .sleeping
+            case (.notStarted, .stop), (.awake, .stop), (.sleeping, .stop): self = .stopped
+            default: return false
+            }
+            return true
+        }
+    }
+
+    private enum RecoveryState {
+        case idle
+        case waiting(id: UUID, task: Task<Void, Never>)
+        case checking(id: UUID, task: Task<Void, Never>)
+
+        var task: Task<Void, Never>? {
+            switch self {
+            case .idle: nil
+            case .waiting(_, let task), .checking(_, let task): task
+            }
+        }
+        var requestID: UUID? {
+            switch self {
+            case .idle: nil
+            case .waiting(let id, _), .checking(let id, _): id
+            }
+        }
+    }
+
     let ipv4: IPMonitor
     let ipv6: IPMonitor
     let preferences: Preferences
@@ -18,13 +58,11 @@ final class AppModel {
     @ObservationIgnored private let lifecycle: any AppLifecycleMonitoring
     @ObservationIgnored private var refreshTasks: [IPFamily: Task<Void, Never>] = [:]
     @ObservationIgnored private var timerTasks: [IPFamily: Task<Void, Never>] = [:]
-    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var connectionNotificationTask: Task<Void, Never>?
-    @ObservationIgnored private var ipNotificationTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryState = RecoveryState.idle
+    @ObservationIgnored private let connectionAlerts = AlertQueue()
+    @ObservationIgnored private let ipAlerts = AlertQueue()
     @ObservationIgnored private var pendingIPAlerts: [IPFamily: IPChange] = [:]
-    @ObservationIgnored private var isAsleep = false
-    @ObservationIgnored private var hasStarted = false
-    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored private var lifecycleState = LifecycleState.notStarted
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
 
     init(client: any IPLookingUp = LookupClient(), preferences: Preferences = Preferences(),
@@ -42,7 +80,7 @@ final class AppModel {
         self.sleep = sleep
         for family in IPFamily.allCases {
             addressMonitor(for: family).onAddressResolved = { [weak self] in
-                guard let self else { return }
+                guard let self, lifecycleState.allowsWork else { return }
                 displayFamily = .automatic(ipv4: ipv4, ipv6: ipv6, previous: displayFamily)
                 networkHealth.lookupSucceeded()
                 scheduleRecoveryCheck()
@@ -102,35 +140,31 @@ final class AppModel {
     var anyNotificationsEnabled: Bool { preferences.notifyChanges || preferences.notifyConnectionChanges }
 
     func start() {
-        guard !hasStarted else { return }
-        hasStarted = true
-        isRunning = true
+        guard lifecycleState.transition(on: .start) else { return }
         networkHealth.onConnectionChange = { [weak self] change in self?.notifyConnectionChange(change) }
         for family in IPFamily.allCases {
             addressMonitor(for: family).onChange = { [weak self] change in
-                guard let self, isRunning else { return }
+                guard let self, lifecycleState.acceptsEvents else { return }
                 history.record(change)
                 // Capture eligibility before location enrichment can outlive the alert setting.
                 pendingIPAlerts[change.family] = preferences.notifyChanges ? change : nil
             }
             addressMonitor(for: family).onChangeWithLocation = { [weak self] change, location in
-                guard let self, isRunning else { return }
+                guard let self, lifecycleState.acceptsEvents else { return }
                 notifyIPChange(change, location: location)
             }
         }
         lifecycle.start(networkChanged: { [weak self] online in
-            guard let self, isRunning else { return }
+            guard let self, lifecycleState.acceptsEvents else { return }
             networkChanged(online: online)
         }, willSleep: { [weak self] in
-            guard let self, isRunning else { return }
-            isAsleep = true
+            guard let self, lifecycleState.transition(on: .sleep) else { return }
             networkHealth.resetConnectionBaseline()
             cancelConnectionNotifications()
             cancelPendingWork()
             for family in IPFamily.allCases { addressMonitor(for: family).cancelRefresh() }
         }, didWake: { [weak self] online in
-            guard let self, isRunning else { return }
-            isAsleep = false
+            guard let self, lifecycleState.transition(on: .wake) else { return }
             networkHealth.resetConnectionBaseline()
             networkChanged(online: online)
         })
@@ -142,7 +176,7 @@ final class AppModel {
     }
 
     func stop() {
-        isRunning = false
+        guard lifecycleState.transition(on: .stop) else { return }
         cancelIPNotifications()
         cancelConnectionNotifications()
         cancelPendingWork()
@@ -155,10 +189,11 @@ final class AppModel {
     }
 
     private func refresh(_ family: IPFamily) {
+        guard lifecycleState.allowsWork else { return }
         timerTasks[family]?.cancel()
         refreshTasks[family]?.cancel()
         let monitor = addressMonitor(for: family)
-        guard !monitor.isOffline, !isAsleep else { return }
+        guard !monitor.isOffline else { return }
         refreshTasks[family] = Task { [weak self] in
             guard let self else { return }
             await monitor.refreshAddress()
@@ -187,17 +222,10 @@ final class AppModel {
     func syncLoginStatus() { launchAtLogin = SMAppService.mainApp.status == .enabled }
 
     private func notifyConnectionChange(_ change: ConnectionChange) {
-        guard preferences.notifyConnectionChanges, !isAsleep else { return }
+        guard preferences.notifyConnectionChanges, lifecycleState == .awake else { return }
         let info = notificationInfo(markStale: change == .lost)
-        let previous = connectionNotificationTask
-        connectionNotificationTask = Task { [weak self] in
-            // Keep loss and recovery in order, including during permission checks.
-            await withTaskCancellationHandler {
-                await previous?.value
-            } onCancel: {
-                previous?.cancel()
-            }
-            guard let self, !Task.isCancelled, !isAsleep, preferences.notifyConnectionChanges else { return }
+        connectionAlerts.enqueue { [weak self] in
+            guard let self, !Task.isCancelled, lifecycleState == .awake, preferences.notifyConnectionChanges else { return }
             await notifications.send(change, info: info)
         }
     }
@@ -205,28 +233,20 @@ final class AppModel {
     private func notifyIPChange(_ change: IPChange, location: IPLocation?) {
         guard pendingIPAlerts[change.family] == change else { return }
         pendingIPAlerts[change.family] = nil
-        guard preferences.notifyChanges, isRunning else { return }
-        let previous = ipNotificationTask
-        ipNotificationTask = Task { [weak self] in
-            await withTaskCancellationHandler {
-                await previous?.value
-            } onCancel: {
-                previous?.cancel()
-            }
-            guard let self, !Task.isCancelled, isRunning, preferences.notifyChanges else { return }
+        guard preferences.notifyChanges, lifecycleState.acceptsEvents else { return }
+        ipAlerts.enqueue { [weak self] in
+            guard let self, !Task.isCancelled, lifecycleState.acceptsEvents, preferences.notifyChanges else { return }
             await notifications.send(change, location: location)
         }
     }
 
     private func cancelIPNotifications() {
         pendingIPAlerts.removeAll()
-        ipNotificationTask?.cancel()
-        ipNotificationTask = nil
+        ipAlerts.cancel()
     }
 
     private func cancelConnectionNotifications() {
-        connectionNotificationTask?.cancel()
-        connectionNotificationTask = nil
+        connectionAlerts.cancel()
     }
 
     private func networkChanged(online: Bool) {
@@ -243,7 +263,7 @@ final class AppModel {
     private func scheduleNextCheck(for family: IPFamily) {
         timerTasks[family]?.cancel()
         let monitor = addressMonitor(for: family)
-        guard !isAsleep, !monitor.isOffline,
+        guard lifecycleState.allowsWork, !monitor.isOffline,
               let delay = preferences.interval.delay(afterFailures: monitor.failureCount) else { return }
         timerTasks[family] = Task { [weak self, sleep] in
             do { try await sleep(.seconds(delay)) }
@@ -255,8 +275,7 @@ final class AppModel {
 
     private func cancelPendingWork() {
         networkHealth.cancelPendingCheck()
-        recoveryTask?.cancel()
-        recoveryTask = nil
+        cancelRecoveryCheck()
         for task in timerTasks.values { task.cancel() }
         for task in refreshTasks.values { task.cancel() }
         timerTasks.removeAll()
@@ -264,28 +283,35 @@ final class AppModel {
     }
 
     private func scheduleRecoveryCheck() {
-        guard !isAsleep, preferences.interval != .off else {
-            recoveryTask?.cancel()
-            recoveryTask = nil
+        guard lifecycleState.allowsWork, preferences.interval != .off else {
+            cancelRecoveryCheck()
             return
         }
         // A normal refresh may share the successful probe. Let its recovery continuation refresh the addresses.
-        if networkHealth.condition == .lookupUnavailable, recoveryTask != nil { return }
+        if networkHealth.condition == .lookupUnavailable, recoveryState.task != nil { return }
         guard networkHealth.condition == .unreachable else {
-            recoveryTask?.cancel()
-            recoveryTask = nil
+            cancelRecoveryCheck()
             return
         }
-        guard recoveryTask == nil else { return }
-        recoveryTask = Task { [weak self, sleep] in
+        guard case .idle = recoveryState else { return }
+        let request = UUID()
+        let task = Task { [weak self, sleep] in
             do { try await sleep(.seconds(3)) }
             catch { return }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled,
+                  case .waiting(let current, let task) = recoveryState, current == request else { return }
+            recoveryState = .checking(id: request, task: task)
             let recovered = await networkHealth.checkRecovery()
-            guard !Task.isCancelled else { return }
-            recoveryTask = nil
+            guard !Task.isCancelled, recoveryState.requestID == request else { return }
+            recoveryState = .idle
             if recovered || networkHealth.condition == .lookupUnavailable { refresh() }
             else { scheduleRecoveryCheck() }
         }
+        recoveryState = .waiting(id: request, task: task)
+    }
+
+    private func cancelRecoveryCheck() {
+        recoveryState.task?.cancel()
+        recoveryState = .idle
     }
 }

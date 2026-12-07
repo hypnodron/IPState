@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 import IPStateTestSupport
@@ -6,6 +7,38 @@ import IPStateCore
 
 @MainActor
 struct AppLifecycleTests {
+    @Test func platformMonitoringStartsOnceAndCannotRestartAfterStop() async throws {
+        let center = NotificationCenter()
+        let lifecycle = SystemAppLifecycleMonitor(center: center)
+        defer { lifecycle.stop() }
+        var sleepEvents = 0
+        for _ in 0..<2 {
+            lifecycle.start(networkChanged: { _ in }, willSleep: { sleepEvents += 1 }, didWake: { _ in })
+        }
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        try #require(await eventually { sleepEvents > 0 })
+        #expect(sleepEvents == 1)
+        lifecycle.stop()
+        lifecycle.start(networkChanged: { _ in }, willSleep: { sleepEvents += 1 }, didWake: { _ in })
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        let barrier = Task { @MainActor in await Task.yield() }
+        try #require(await taskCompletes(barrier))
+        #expect(sleepEvents == 1)
+    }
+
+    @Test func thePlatformMonitorRejectsASleepCallbackQueuedBeforeStop() async throws {
+        let center = NotificationCenter()
+        let lifecycle = SystemAppLifecycleMonitor(center: center)
+        defer { lifecycle.stop() }
+        var sleepEvents = 0
+        lifecycle.start(networkChanged: { _ in }, willSleep: { sleepEvents += 1 }, didWake: { _ in })
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        lifecycle.stop()
+        let barrier = Task { @MainActor in await Task.yield() }
+        try #require(await taskCompletes(barrier))
+        #expect(sleepEvents == 0)
+    }
+
     @Test func aVPNPathEventRestartsIPv6ChecksAtTheConfiguredInterval() async throws {
         let domain = "IPStatePathRetryTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!

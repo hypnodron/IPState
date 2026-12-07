@@ -5,20 +5,28 @@ import Sparkle
 
 @MainActor @Observable
 final class AppUpdater: NSObject, SPUUpdaterDelegate {
-    private(set) var canCheckForUpdates = false
+    enum StartupState: Equatable {
+        case notStarted, started, failed(String)
+    }
+
+    private var checkAvailable = false
+    var canCheckForUpdates: Bool { startupState == .started && checkAvailable }
     private(set) var automaticallyChecksForUpdates = false
-    private(set) var errorMessage: String?
+    private(set) var startupState = StartupState.notStarted
+    var errorMessage: String? {
+        if case .failed(let message) = startupState { return message }
+        return nil
+    }
     var includesPreviewReleases: Bool {
         didSet {
             defaults.set(includesPreviewReleases, forKey: "includesPreviewReleases")
-            if hasStarted { updater.resetUpdateCycleAfterShortDelay() }
+            if startupState == .started { updater.resetUpdateCycleAfterShortDelay() }
         }
     }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var updater: SPUUpdater!
     @ObservationIgnored private var observations: [AnyCancellable] = []
-    @ObservationIgnored private var hasStarted = false
 
     init(hostBundle: Bundle = .main, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -27,20 +35,19 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         let driver = SPUStandardUserDriver(hostBundle: hostBundle, delegate: nil)
         updater = SPUUpdater(hostBundle: hostBundle, applicationBundle: hostBundle, userDriver: driver, delegate: self)
         observations = [
-            updater.publisher(for: \.canCheckForUpdates).sink { [weak self] in self?.canCheckForUpdates = $0 },
+            updater.publisher(for: \.canCheckForUpdates).sink { [weak self] in self?.checkAvailable = $0 },
             updater.publisher(for: \.automaticallyChecksForUpdates).sink { [weak self] in self?.automaticallyChecksForUpdates = $0 }
         ]
     }
 
     func start() {
-        guard !hasStarted else { return }
+        guard startupState != .started else { return }
         do {
             try updater.start()
-            hasStarted = true
-            errorMessage = nil
+            startupState = .started
         } catch {
-            canCheckForUpdates = false
-            errorMessage = "App updates are unavailable: \(error.localizedDescription)"
+            checkAvailable = false
+            startupState = .failed("App updates are unavailable: \(error.localizedDescription)")
         }
     }
 

@@ -37,6 +37,46 @@ private actor GatedProbe: ConnectivityChecking {
 
 @MainActor
 struct NetworkHealthTests {
+    @Test func probeCooldownExpiresAtThirtySecondsAndANewPathResetsIt() async {
+        var now = Date()
+        let probe = Probe(reachable: false)
+        let health = NetworkHealth(client: probe, now: { now })
+        let monitor = IPMonitor(client: HealthLookup())
+        await monitor.refresh()
+        health.pathChanged(available: true)
+        await health.update(monitors: [monitor])
+        now = now.addingTimeInterval(29)
+        await health.update(monitors: [monitor])
+        #expect(await probe.calls == 1)
+        now = now.addingTimeInterval(1)
+        await health.update(monitors: [monitor])
+        #expect(await probe.calls == 2)
+        health.pathChanged(available: true)
+        await health.update(monitors: [monitor])
+        #expect(await probe.calls == 3)
+        #expect(health.condition == .unreachable)
+    }
+
+    @Test func anInvalidatedProbeCannotReplaceANewerProbeOrResetItsCooldown() async throws {
+        let monitor = IPMonitor(client: HealthLookup())
+        await monitor.refresh()
+        let probe = GatedProbe()
+        defer { Task { await probe.releasePending() } }
+        let health = NetworkHealth(client: probe)
+        defer { health.cancelPendingCheck() }
+        let old = Task { await health.update(monitors: [monitor]) }
+        defer { old.cancel() }
+        try #require(await eventually { await probe.isWaiting })
+        health.pathChanged(available: true)
+        await health.update(monitors: [monitor])
+        #expect(health.condition == .lookupUnavailable)
+        await probe.complete(reachable: false)
+        try #require(await taskCompletes(old))
+        await health.update(monitors: [monitor])
+        #expect(health.condition == .lookupUnavailable)
+        #expect(await probe.calls == 2)
+    }
+
     @Test func disconnectedPathImmediatelyOverridesOldSuccessfulLookups() async {
         let client = HealthLookup()
         await client.recover()

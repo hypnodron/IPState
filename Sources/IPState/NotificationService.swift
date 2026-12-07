@@ -22,6 +22,19 @@ private final class SystemNotificationCenter: NotificationCenterAccess {
 
 @MainActor @Observable
 final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
+    enum TestState: Equatable {
+        case idle, sending, sent, permissionRequired, failed(String)
+
+        var message: String? {
+            switch self {
+            case .idle, .sending: nil
+            case .sent: "Test notification sent. If no banner appears, check notification settings or Focus."
+            case .permissionRequired: "Allow IP State in System Settings → Notifications, then try again."
+            case .failed(let message): message
+            }
+        }
+    }
+
     static func makeContent(title: String, info: IPNotificationInfo, thread: String,
                             previousIP: String? = nil, locale: Locale = .current) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
@@ -35,8 +48,9 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
     private(set) var authorization: UNAuthorizationStatus = .notDetermined
     private(set) var errorMessage: String?
-    private(set) var testResult: String?
-    private(set) var isSendingTest = false
+    private(set) var testState = TestState.idle
+    var testResult: String? { testState.message }
+    var isSendingTest: Bool { testState == .sending }
     @ObservationIgnored private let center: any NotificationCenterAccess
 
     init(center: any NotificationCenterAccess = SystemNotificationCenter()) {
@@ -86,23 +100,22 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
 
     func sendTest(_ info: IPNotificationInfo) async {
         guard !isSendingTest else { return }
-        isSendingTest = true
-        testResult = nil
-        defer { isSendingTest = false }
+        testState = .sending
+        defer { if testState == .sending { testState = .idle } }
         await requestAuthorizationIfNeeded()
         guard !Task.isCancelled else { return }
         guard authorization == .authorized || authorization == .provisional else {
-            testResult = "Allow IP State in System Settings → Notifications, then try again."
+            testState = .permissionRequired
             return
         }
         do {
             try await deliver(Self.makeContent(title: "IP State test notification", info: info, thread: "test-notifications"))
             guard !Task.isCancelled else { return }
             errorMessage = nil
-            testResult = "Test notification sent. If no banner appears, check notification settings or Focus."
+            testState = .sent
         } catch {
             guard !Task.isCancelled else { return }
-            testResult = "Could not send the test notification: \(error.localizedDescription)"
+            testState = .failed("Could not send the test notification: \(error.localizedDescription)")
         }
     }
 

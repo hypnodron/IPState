@@ -54,85 +54,103 @@ public struct ConnectivityClient: ConnectivityChecking {
 
 @MainActor @Observable
 public final class NetworkHealth {
-    public private(set) var condition: NetworkCondition = .checking {
-        didSet {
-            let reachable: Bool
-            switch condition {
-            case .checking: return
-            case .online, .lookupUnavailable: reachable = true
-            case .offline, .unreachable: reachable = false
-            }
-            let previous = connectionWasReachable
-            connectionWasReachable = reachable
-            if let previous, previous != reachable {
-                onConnectionChange?(reachable ? .restored : .lost)
-            }
+    private enum PathState { case unknown, available, unavailable }
+    private enum ConnectionBaseline { case unknown, reachable, unreachable }
+    private enum ProbeState {
+        case idle
+        case running(id: UUID, startedAt: Date, task: Task<Bool, Never>)
+        case cooldown(startedAt: Date)
+
+        var task: Task<Bool, Never>? {
+            if case .running(_, _, let task) = self { return task }
+            return nil
         }
     }
+
+    public private(set) var condition: NetworkCondition = .checking
     @ObservationIgnored public var onConnectionChange: (@MainActor (ConnectionChange) -> Void)?
-    @ObservationIgnored private var connectionWasReachable: Bool?
+    @ObservationIgnored private var connectionBaseline = ConnectionBaseline.unknown
     @ObservationIgnored private let client: any ConnectivityChecking
-    @ObservationIgnored private var pathAvailable: Bool?
-    @ObservationIgnored private var epoch = Date()
-    @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var probeTask: Task<Bool, Never>?
-    @ObservationIgnored private var lastProbe: Date?
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private var pathState = PathState.unknown
+    @ObservationIgnored private var epoch: Date
+    @ObservationIgnored private var probeState = ProbeState.idle
 
-    public init(client: any ConnectivityChecking = ConnectivityClient()) { self.client = client }
+    public init(client: any ConnectivityChecking = ConnectivityClient(), now: @escaping () -> Date = Date.init) {
+        self.client = client
+        self.now = now
+        epoch = now()
+    }
 
-    public func resetConnectionBaseline() { connectionWasReachable = nil }
+    public func resetConnectionBaseline() { connectionBaseline = .unknown }
 
     public func cancelPendingCheck() {
-        generation += 1
-        probeTask?.cancel()
-        probeTask = nil
-        lastProbe = nil
+        probeState.task?.cancel()
+        probeState = .idle
     }
 
     public func lookupSucceeded() {
-        guard pathAvailable != false else { return }
+        guard pathState != .unavailable else { return }
         cancelPendingCheck()
-        condition = .online
+        transition(to: .online)
     }
 
     public func pathChanged(available: Bool) {
         cancelPendingCheck()
-        pathAvailable = available
-        epoch = Date()
-        condition = available ? .checking : .offline
+        pathState = available ? .available : .unavailable
+        epoch = now()
+        transition(to: available ? .checking : .offline)
     }
 
     public func update(monitors: [IPMonitor]) async {
-        guard pathAvailable != false, !Task.isCancelled, !monitors.isEmpty else { return }
+        guard pathState != .unavailable, !Task.isCancelled, !monitors.isEmpty else { return }
         if monitors.contains(where: { !$0.isStale && ($0.lastSuccess ?? .distantPast) >= epoch }) {
             lookupSucceeded()
             return
         }
         guard !monitors.contains(where: \.isRefreshing) else { return }
-        if let probeTask { _ = await probeTask.value; return }
-        if let lastProbe, Date().timeIntervalSince(lastProbe) < 30 { return }
+        switch probeState {
+        case .running(_, _, let task): _ = await task.value; return
+        case .cooldown(let startedAt) where now().timeIntervalSince(startedAt) < 30: return
+        case .idle, .cooldown: break
+        }
         _ = await probe()
     }
 
     public func checkRecovery() async -> Bool {
-        guard condition == .unreachable, pathAvailable != false, !Task.isCancelled else { return false }
+        guard condition == .unreachable, pathState != .unavailable, !Task.isCancelled else { return false }
         return await probe()
     }
 
     private func probe() async -> Bool {
-        if let probeTask { return await probeTask.value }
-        let request = generation
-        lastProbe = Date()
+        if let task = probeState.task { return await task.value }
+        let request = UUID()
+        let startedAt = now()
         // The health check outlives any one refresh waiter; replacements share its result.
         let task = Task { [weak self, client] in
             let reachable = await client.isInternetReachable()
             guard let self else { return false }
-            defer { if request == generation { probeTask = nil } }
-            guard request == generation, !Task.isCancelled, pathAvailable != false else { return false }
-            condition = reachable ? .lookupUnavailable : .unreachable
+            guard case .running(let current, let startedAt, _) = probeState, current == request,
+                  !Task.isCancelled, pathState != .unavailable else { return false }
+            probeState = .cooldown(startedAt: startedAt)
+            transition(to: reachable ? .lookupUnavailable : .unreachable)
             return reachable
         }
-        probeTask = task
+        probeState = .running(id: request, startedAt: startedAt, task: task)
         return await task.value
+    }
+
+    private func transition(to next: NetworkCondition) {
+        condition = next
+        let baseline: ConnectionBaseline
+        switch next {
+        case .checking: return
+        case .online, .lookupUnavailable: baseline = .reachable
+        case .offline, .unreachable: baseline = .unreachable
+        }
+        let previous = connectionBaseline
+        connectionBaseline = baseline
+        guard previous != .unknown, previous != baseline else { return }
+        onConnectionChange?(baseline == .reachable ? .restored : .lost)
     }
 }
