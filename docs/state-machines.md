@@ -90,12 +90,26 @@ macOS owns permission status. `NotificationService.AuthorizationRequest` tracks 
 Concurrent callers share that request through the status refresh that follows it.
 Permission reads carry a revision, so a delayed response cannot replace a newer status.
 
+`AppModel.AutomaticAuthorization` moves from idle to checking when app alerts need permission.
+Shutdown or disabling the last alert type cancels the app's pending check before it can start a prompt.
+The notification service owns a system request once it starts. A manual test can still request permission.
+
 `AppModel.LoginState` stores the last observed login item status or a failed registration attempt with its status.
 The toggle and approval hint follow that status. A system status change replaces any previous attempt error.
 
+## Settings edits and history
+
+`NumberSettingField.EditState` is synced or edited. The synced field displays the current bound value.
+An edited field holds a draft until Return, focus loss, or removal. Commit accepts a valid number and returns to synced.
+An untouched field never writes its displayed text back to the setting.
+
+`IPHistory.State` is disabled, recording, unreadable, or save failed. A failed save still keeps entries in memory.
+Clearing history removes saved entries. Opting out also stops recording and clears entries.
+Startup with history off finishes any interrupted opt-out by removing leftover saved entries.
+
 ## Remaining state
 
-The scan also covered preferences, history, menu formatting, settings, provider fallbacks, and release scripts.
+The scan also covered preferences, menu formatting, settings windows, provider fallbacks, and release scripts.
 Independent preferences, saved records, and parser accumulators remain ordinary data.
 SwiftUI owns field focus. AppKit frame-restoration and reentrancy flags remain local guards.
 Provider fallbacks are sequential request loops; release scripts and Actions already express their steps directly.

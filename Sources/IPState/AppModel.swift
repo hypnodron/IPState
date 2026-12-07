@@ -85,6 +85,11 @@ final class AppModel {
         }
     }
 
+    private enum AutomaticAuthorization {
+        case idle
+        case checking(Task<Void, Never>)
+    }
+
     let ipv4: IPMonitor
     let ipv6: IPMonitor
     let preferences: Preferences
@@ -104,6 +109,7 @@ final class AppModel {
     @ObservationIgnored private let connectionAlerts = AlertQueue()
     @ObservationIgnored private let ipAlerts = AlertQueue()
     @ObservationIgnored private var pendingIPAlerts: [IPFamily: IPChange] = [:]
+    @ObservationIgnored private var automaticAuthorization = AutomaticAuthorization.idle
     @ObservationIgnored private var lifecycleState = LifecycleState.notStarted
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
 
@@ -168,8 +174,8 @@ final class AppModel {
         get { preferences.notifyChanges }
         set {
             preferences.notifyChanges = newValue
-            if newValue { Task { await notifications.requestAuthorizationIfNeeded() } }
-            else { cancelIPNotifications() }
+            if !newValue { cancelIPNotifications() }
+            reconcileAutomaticAuthorization(requestIfNeeded: newValue)
         }
     }
 
@@ -177,8 +183,8 @@ final class AppModel {
         get { preferences.notifyConnectionChanges }
         set {
             preferences.notifyConnectionChanges = newValue
-            if newValue { Task { await notifications.requestAuthorizationIfNeeded() } }
-            else { cancelConnectionNotifications() }
+            if !newValue { cancelConnectionNotifications() }
+            reconcileAutomaticAuthorization(requestIfNeeded: newValue)
         }
     }
 
@@ -214,14 +220,19 @@ final class AppModel {
             networkChanged(online: online)
         })
         refresh()
-        Task {
-            if anyNotificationsEnabled { await notifications.requestAuthorizationIfNeeded() }
-            else { await notifications.updateAuthorization() }
+        if anyNotificationsEnabled {
+            reconcileAutomaticAuthorization(requestIfNeeded: true)
+        } else {
+            Task { [weak self] in
+                guard let self, lifecycleState != .stopped else { return }
+                await notifications.updateAuthorization()
+            }
         }
     }
 
     func stop() {
         guard lifecycleState.transition(on: .stop) else { return }
+        cancelAutomaticAuthorization()
         cancelIPNotifications()
         cancelConnectionNotifications()
         cancelPendingWork()
@@ -269,6 +280,24 @@ final class AppModel {
     func syncLoginStatus() {
         let status = loginItem.status
         if status != loginState.status { loginState = .observed(status) }
+    }
+
+    private func reconcileAutomaticAuthorization(requestIfNeeded: Bool) {
+        guard lifecycleState != .stopped, anyNotificationsEnabled else {
+            cancelAutomaticAuthorization()
+            return
+        }
+        guard requestIfNeeded, case .idle = automaticAuthorization else { return }
+        automaticAuthorization = .checking(Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await notifications.requestAuthorizationIfNeeded()
+            if !Task.isCancelled { automaticAuthorization = .idle }
+        })
+    }
+
+    private func cancelAutomaticAuthorization() {
+        if case .checking(let task) = automaticAuthorization { task.cancel() }
+        automaticAuthorization = .idle
     }
 
     private func notifyConnectionChange(_ change: ConnectionChange) {

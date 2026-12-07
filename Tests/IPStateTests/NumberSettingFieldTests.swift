@@ -7,6 +7,29 @@ import IPStateCore
 
 @MainActor
 struct NumberSettingFieldTests {
+    @Test func submittingAnUntouchedFieldDoesNotWriteItsOldValue() async throws {
+        _ = NSApplication.shared
+        var value = 20
+        var writes: [Int] = []
+        let host = NSHostingView(rootView: NumberSettingField("Keep", value: Binding(
+            get: { value }, set: { writes.append($0); value = $0 }
+        )).frame(width: 80))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 60),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        let field = try #require(findField(host))
+        #expect(window.makeFirstResponder(field))
+        await Task.yield()
+        value = 30
+        let action = try #require(field.action)
+        #expect(field.sendAction(action, to: field.target))
+        #expect(value == 30)
+        #expect(writes.isEmpty)
+    }
+
     @Test func anUnfinishedHistoryCountDoesNotDeleteEntries() async throws {
         _ = NSApplication.shared
         let domain = "IPStateNumberFieldTests.\(UUID().uuidString)"

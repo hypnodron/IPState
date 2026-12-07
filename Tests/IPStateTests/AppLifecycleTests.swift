@@ -15,6 +15,26 @@ private final class TestLoginItem: LoginItemAccess {
 
 @MainActor
 struct AppLifecycleTests {
+    @Test(arguments: [false, true])
+    func automaticPermissionPromptRequiresAnActiveRequest(stopApp: Bool) async throws {
+        try await withAppScenario { scenario in
+            let app = scenario.app
+            let center = scenario.center
+            center.status = .notDetermined
+            center.pauseStatus = true
+            app.notificationsEnabled = false
+            app.notificationsEnabled = true
+            try #require(await eventually { center.statusWaiting })
+
+            if stopApp { app.stop() }
+            else { app.notificationsEnabled = false }
+            let completed = center.completedStatusChecks
+            center.resumeStatus()
+            try #require(await eventually { center.completedStatusChecks > completed })
+            #expect(center.authorizationRequests == 0)
+        }
+    }
+
     @Test func systemApprovalReplacesThePendingLoginState() {
         let loginItem = TestLoginItem()
         let domain = "IPStateLoginTests.\(UUID().uuidString)"

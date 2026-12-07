@@ -19,6 +19,22 @@ struct HistoryTests {
         }
     }
 
+    @Test func startupWithHistoryOffRemovesRecordsLeftByAnInterruptedOptOut() {
+        withHistory { history, defaults in
+            history.isEnabled = true
+            history.record(IPChange(oldIP: "203.0.113.1", newIP: "203.0.113.2"))
+            #expect(defaults.data(forKey: "ipHistory") != nil)
+
+            defaults.set(false, forKey: "keepIPHistory")
+            let disabled = IPHistory(defaults: defaults)
+            #expect(!disabled.isEnabled)
+            #expect(defaults.data(forKey: "ipHistory") == nil)
+
+            disabled.isEnabled = true
+            #expect(IPHistory(defaults: defaults).entries.isEmpty)
+        }
+    }
+
     @Test func historyKeepsOnlyTwentyNewestChanges() {
         withHistory { history, defaults in
             history.isEnabled = true
