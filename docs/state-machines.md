@@ -50,9 +50,10 @@ Success makes the retained result current. Failure preserves its data and marks 
 Cancellation returns to idle without inventing a new result. Only the matching request can finish a refresh.
 Callbacks can cancel a refresh synchronously; its identity is checked again before further state changes.
 
-`IPMonitor.LocationState` is independent: `idle ↔ resolving(address, id, task)`.
-Unchanged-address polls share that request. A changed IP cancels it; obsolete completions cannot update another IP's location.
-Each detected change retains its own pending alert until enrichment finishes or cancellation supplies a cached fallback.
+`IPMonitor.LocationState` tracks idle, a detected change awaiting enrichment, or an active lookup.
+The active lookup owns its address, task, and any change it must complete.
+Unchanged-address polls share the lookup. Cancelling one waiter leaves it active.
+A changed IP or explicit monitor cancellation ends the lookup. The monitor completes any pending alert with the cache result for its own IP.
 
 `IPLocationCache.Lookup` classifies a cache read as `fresh(location)`, `stale(location)`, or `missing`.
 Entries become stale after 24 hours and expire after seven days. Expiry removes them; stale entries remain visible during revalidation.
@@ -70,6 +71,8 @@ Private states describe the evidence and work behind it:
 | `AppModel.RecoveryState` | Idle, waiting, checking | An unreachable connection schedules a three-second wait, then a recovery probe |
 
 Normal probe cooldown lasts 30 seconds from request start. Recovery checks bypass cooldown while the Internet remains unreachable.
+A successful address snapshot confirms a path only if its request began after the path was observed.
+The request and path use a monotonic clock for this comparison. The displayed update time still uses wall time.
 A path change, successful lookup, sleep, or shutdown invalidates pending probes. Cancelling one waiter leaves a shared probe useful.
 Each recovery continuation checks its identity. A successful shared probe still triggers a fresh address check.
 

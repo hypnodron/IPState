@@ -54,7 +54,18 @@ public struct ConnectivityClient: ConnectivityChecking {
 
 @MainActor @Observable
 public final class NetworkHealth {
-    private enum PathState { case unknown, available, unavailable }
+    private enum PathState {
+        case unknown(since: ContinuousClock.Instant)
+        case available(since: ContinuousClock.Instant)
+        case unavailable
+
+        var lookupBoundary: ContinuousClock.Instant? {
+            switch self {
+            case .unknown(let since), .available(let since): since
+            case .unavailable: nil
+            }
+        }
+    }
     private enum ConnectionBaseline { case unknown, reachable, unreachable }
     private enum ProbeState {
         case idle
@@ -72,14 +83,12 @@ public final class NetworkHealth {
     @ObservationIgnored private var connectionBaseline = ConnectionBaseline.unknown
     @ObservationIgnored private let client: any ConnectivityChecking
     @ObservationIgnored private let now: () -> Date
-    @ObservationIgnored private var pathState = PathState.unknown
-    @ObservationIgnored private var epoch: Date
+    @ObservationIgnored private var pathState = PathState.unknown(since: .now)
     @ObservationIgnored private var probeState = ProbeState.idle
 
     public init(client: any ConnectivityChecking = ConnectivityClient(), now: @escaping () -> Date = Date.init) {
         self.client = client
         self.now = now
-        epoch = now()
     }
 
     public func resetConnectionBaseline() { connectionBaseline = .unknown }
@@ -90,21 +99,20 @@ public final class NetworkHealth {
     }
 
     public func lookupSucceeded() {
-        guard pathState != .unavailable else { return }
+        guard pathState.lookupBoundary != nil else { return }
         cancelPendingCheck()
         transition(to: .online)
     }
 
     public func pathChanged(available: Bool) {
         cancelPendingCheck()
-        pathState = available ? .available : .unavailable
-        epoch = now()
+        pathState = available ? .available(since: .now) : .unavailable
         transition(to: available ? .checking : .offline)
     }
 
     public func update(monitors: [IPMonitor]) async {
-        guard pathState != .unavailable, !Task.isCancelled, !monitors.isEmpty else { return }
-        if monitors.contains(where: { !$0.isStale && ($0.lastSuccess ?? .distantPast) >= epoch }) {
+        guard let boundary = pathState.lookupBoundary, !Task.isCancelled, !monitors.isEmpty else { return }
+        if monitors.contains(where: { $0.hasCurrentAddress(forPathSince: boundary) }) {
             lookupSucceeded()
             return
         }
@@ -118,7 +126,7 @@ public final class NetworkHealth {
     }
 
     public func checkRecovery() async -> Bool {
-        guard condition == .unreachable, pathState != .unavailable, !Task.isCancelled else { return false }
+        guard condition == .unreachable, pathState.lookupBoundary != nil, !Task.isCancelled else { return false }
         return await probe()
     }
 
@@ -131,7 +139,7 @@ public final class NetworkHealth {
             let reachable = await client.isInternetReachable()
             guard let self else { return false }
             guard case .running(let current, let startedAt, _) = probeState, current == request,
-                  !Task.isCancelled, pathState != .unavailable else { return false }
+                  !Task.isCancelled, pathState.lookupBoundary != nil else { return false }
             probeState = .cooldown(startedAt: startedAt)
             transition(to: reachable ? .lookupUnavailable : .unreachable)
             return reachable

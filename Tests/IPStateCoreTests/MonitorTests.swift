@@ -74,6 +74,10 @@ private actor GatedLookup: IPLookingUp {
     }
 }
 
+private struct ReachableConnection: ConnectivityChecking {
+    func isInternetReachable() async -> Bool { true }
+}
+
 private actor SupersedingLookup: IPLookingUp {
     private var addresses: [CheckedContinuation<String, Never>?] = []
     private var location: CheckedContinuation<IPLocation, Never>?
@@ -100,6 +104,56 @@ private actor SupersedingLookup: IPLookingUp {
 
 @MainActor
 struct MonitorTests {
+    @Test func anAddressRequestStartedBeforeAPathChangeCannotConfirmTheNewPath() async throws {
+        let client = GatedLookup()
+        defer { Task { await client.releasePending() } }
+        let monitor = IPMonitor(client: client)
+        let health = NetworkHealth(client: ReachableConnection())
+        health.pathChanged(available: true)
+
+        let old = Task { await monitor.refresh() }
+        defer { old.cancel() }
+        try #require(await eventually { await client.requestCount == 1 })
+        health.pathChanged(available: true)
+        await client.complete(0, with: "203.0.113.10")
+        try #require(await taskCompletes(old))
+        await health.update(monitors: [monitor])
+        #expect(health.condition == .lookupUnavailable)
+
+        let current = Task { await monitor.refresh() }
+        defer { current.cancel() }
+        try #require(await eventually { await client.requestCount == 2 })
+        await client.complete(1, with: "203.0.113.10")
+        try #require(await taskCompletes(current))
+        await health.update(monitors: [monitor])
+        #expect(health.condition == .online)
+    }
+
+    @Test func cancellingARefreshWaiterPreservesSharedLocationAndItsAlert() async throws {
+        let client = LookupFixture()
+        defer { Task { await client.releaseCountry() } }
+        let monitor = IPMonitor(client: client)
+        defer { monitor.cancelRefresh() }
+        await monitor.refresh()
+        await client.configure(ip: "203.0.113.20")
+        await client.blockNextCountry()
+        var locations: [IPLocation?] = []
+        monitor.onChangeWithLocation = { _, location in locations.append(location) }
+        await monitor.refreshAddress()
+        try #require(await eventually { await client.isWaitingForCountry })
+
+        var resolved = false
+        monitor.onAddressResolved = { resolved = true }
+        let waiter = Task { await monitor.refresh() }
+        defer { waiter.cancel() }
+        try #require(await eventually { resolved })
+        waiter.cancel()
+        await client.releaseCountry()
+        try #require(await taskCompletes(waiter))
+        #expect(monitor.city == "Amsterdam")
+        #expect(locations == [IPLocation(countryCode: "NL", city: "Amsterdam")])
+    }
+
     @Test func goingOfflineWhileFinishingAnOlderAlertInvalidatesTheNewAddress() async throws {
         let client = LookupFixture()
         defer { Task { await client.releaseCountry() } }
