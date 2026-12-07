@@ -69,8 +69,8 @@ public final class NetworkHealth {
     private enum ConnectionBaseline { case unknown, reachable, unreachable }
     private enum ProbeState {
         case idle
-        case running(id: UUID, startedAt: Date, task: Task<Bool, Never>)
-        case cooldown(startedAt: Date)
+        case running(id: UUID, cooldown: Range<Duration>, task: Task<Bool, Never>)
+        case cooldown(Range<Duration>)
 
         var task: Task<Bool, Never>? {
             if case .running(_, _, let task) = self { return task }
@@ -82,13 +82,22 @@ public final class NetworkHealth {
     @ObservationIgnored public var onConnectionChange: (@MainActor (ConnectionChange) -> Void)?
     @ObservationIgnored private var connectionBaseline = ConnectionBaseline.unknown
     @ObservationIgnored private let client: any ConnectivityChecking
-    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let probeTime: () -> Duration
     @ObservationIgnored private var pathState = PathState.unknown(since: .now)
     @ObservationIgnored private var probeState = ProbeState.idle
 
-    public init(client: any ConnectivityChecking = ConnectivityClient(), now: @escaping () -> Date = Date.init) {
+    public convenience init(client: any ConnectivityChecking = ConnectivityClient()) {
+        let origin = ContinuousClock.now
+        self.init(client: client, probeTime: { origin.duration(to: .now) })
+    }
+
+    public convenience init(client: any ConnectivityChecking = ConnectivityClient(), now: @escaping () -> Date) {
+        self.init(client: client, probeTime: { .seconds(now().timeIntervalSinceReferenceDate) })
+    }
+
+    private init(client: any ConnectivityChecking, probeTime: @escaping () -> Duration) {
         self.client = client
-        self.now = now
+        self.probeTime = probeTime
     }
 
     public func resetConnectionBaseline() { connectionBaseline = .unknown }
@@ -119,7 +128,7 @@ public final class NetworkHealth {
         guard !monitors.contains(where: \.isRefreshing) else { return }
         switch probeState {
         case .running(_, _, let task): _ = await task.value; return
-        case .cooldown(let startedAt) where now().timeIntervalSince(startedAt) < 30: return
+        case .cooldown(let window) where window.contains(probeTime()): return
         case .idle, .cooldown: break
         }
         _ = await probe()
@@ -133,18 +142,19 @@ public final class NetworkHealth {
     private func probe() async -> Bool {
         if let task = probeState.task { return await task.value }
         let request = UUID()
-        let startedAt = now()
+        let startedAt = probeTime()
+        let cooldown = startedAt..<(startedAt + .seconds(30))
         // The health check outlives any one refresh waiter; replacements share its result.
         let task = Task { [weak self, client] in
             let reachable = await client.isInternetReachable()
             guard let self else { return false }
-            guard case .running(let current, let startedAt, _) = probeState, current == request,
+            guard case .running(let current, let cooldown, _) = probeState, current == request,
                   !Task.isCancelled, pathState.lookupBoundary != nil else { return false }
-            probeState = .cooldown(startedAt: startedAt)
+            probeState = .cooldown(cooldown)
             transition(to: reachable ? .lookupUnavailable : .unreachable)
             return reachable
         }
-        probeState = .running(id: request, startedAt: startedAt, task: task)
+        probeState = .running(id: request, cooldown: cooldown, task: task)
         return await task.value
     }
 

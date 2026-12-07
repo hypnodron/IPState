@@ -70,7 +70,8 @@ Private states describe the evidence and work behind it:
 | `NetworkHealth.ConnectionBaseline` | Unknown, reachable, unreachable | The first confirmed state is silent; later changes produce one alert |
 | `AppModel.RecoveryState` | Idle, waiting, checking | An unreachable connection schedules a three-second wait, then a recovery probe |
 
-Normal probe cooldown lasts 30 seconds from request start. Recovery checks bypass cooldown while the Internet remains unreachable.
+Normal probes have a 30-second cooldown window on a monotonic clock, measured from request start.
+A probe may run when the clock is outside that window. Recovery checks bypass the window while the Internet remains unreachable.
 A successful address snapshot confirms a path only if its request began after the path was observed.
 The request and path use a monotonic clock for this comparison. The displayed update time still uses wall time.
 A path change, successful lookup, sleep, or shutdown invalidates pending probes. Cancelling one waiter leaves a shared probe useful.

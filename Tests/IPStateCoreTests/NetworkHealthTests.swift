@@ -57,6 +57,22 @@ struct NetworkHealthTests {
         #expect(health.condition == .unreachable)
     }
 
+    @Test func aClockRollbackEndsThePreviousCooldown() async {
+        var now = Date(timeIntervalSince1970: 60)
+        let probe = Probe(reachable: false)
+        let health = NetworkHealth(client: probe, now: { now })
+        let monitor = IPMonitor(client: HealthLookup())
+        await monitor.refresh()
+        await health.update(monitors: [monitor])
+        #expect(await probe.calls == 1)
+
+        now = now.addingTimeInterval(-60)
+        await health.update(monitors: [monitor])
+        #expect(await probe.calls == 2)
+        await health.update(monitors: [monitor])
+        #expect(await probe.calls == 2)
+    }
+
     @Test func anInvalidatedProbeCannotReplaceANewerProbeOrResetItsCooldown() async throws {
         let monitor = IPMonitor(client: HealthLookup())
         await monitor.refresh()
