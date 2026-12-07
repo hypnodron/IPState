@@ -33,6 +33,11 @@ Repeated start calls cannot register duplicate observers. Stop also rejects call
 
 ## Address and location checks
 
+`AppModel.RefreshSchedule` tracks each address family separately. A family is idle, waiting for a timer, or checking.
+Manual refresh replaces the current work. Cancelled work skips requests that have yet to start.
+An interval change reschedules waiting timers. An active check uses the latest interval when it finishes.
+Timer and check completions must match the active request before they can schedule new work.
+
 `IPMonitor.AddressState` separates activity from result freshness:
 
 | State | Meaning | Accepted transitions |
@@ -79,11 +84,18 @@ Cancellation returns an unfinished test to idle. Duplicate tests are ignored dur
 The button state and result message derive from this one value.
 
 `AppUpdater.StartupState` is not started, started, or failed. A failed start can retry; a successful start cannot repeat.
-Sparkle owns the remaining update workflow. macOS owns notification authorization, represented by `UNAuthorizationStatus`.
+Sparkle owns the remaining update workflow.
+
+macOS owns permission status. `NotificationService.AuthorizationRequest` tracks whether a system request is in progress.
+Concurrent callers share that request through the status refresh that follows it.
+Permission reads carry a revision, so a delayed response cannot replace a newer status.
+
+`AppModel.LoginState` stores the last observed login item status or a failed registration attempt with its status.
+The toggle and approval hint follow that status. A system status change replaces any previous attempt error.
 
 ## Remaining state
 
 The scan also covered preferences, history, menu formatting, settings, provider fallbacks, and release scripts.
-Independent preferences, saved records, parser accumulators, and task handles used only for cancellation remain ordinary data.
+Independent preferences, saved records, and parser accumulators remain ordinary data.
 SwiftUI owns field focus. AppKit frame-restoration and reentrancy flags remain local guards.
 Provider fallbacks are sequential request loops; release scripts and Actions already express their steps directly.

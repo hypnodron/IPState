@@ -32,6 +32,9 @@ final class TestNotificationCenter: NotificationCenterAccess {
     var deliveryFails = false
     var authorizationFails = false
     var pauseStatus = false
+    var pauseAuthorization = false
+    private var authorizationContinuation: CheckedContinuation<Void, Never>?
+    var authorizationWaiting: Bool { authorizationContinuation != nil }
     private var statusContinuation: CheckedContinuation<UNAuthorizationStatus, Never>?
     var statusWaiting: Bool { statusContinuation != nil }
     private(set) var authorizationRequests = 0
@@ -46,9 +49,20 @@ final class TestNotificationCenter: NotificationCenterAccess {
         }
         return status
     }
-    func resumeStatus() { statusContinuation?.resume(returning: status); statusContinuation = nil }
+    func resumeStatus(with snapshot: UNAuthorizationStatus? = nil) {
+        statusContinuation?.resume(returning: snapshot ?? status)
+        statusContinuation = nil
+    }
+    func resumeAuthorization() {
+        authorizationContinuation?.resume()
+        authorizationContinuation = nil
+    }
     func requestAuthorization() async throws {
         authorizationRequests += 1
+        if pauseAuthorization {
+            pauseAuthorization = false
+            await withCheckedContinuation { authorizationContinuation = $0 }
+        }
         if authorizationFails { throw URLError(.unknown) }
         status = .authorized
     }

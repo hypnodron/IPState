@@ -3,6 +3,15 @@ import Observation
 import ServiceManagement
 import IPStateCore
 
+@MainActor
+protocol LoginItemAccess {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+
+extension SMAppService: LoginItemAccess {}
+
 @MainActor @Observable
 final class AppModel {
     private enum LifecycleState {
@@ -44,6 +53,38 @@ final class AppModel {
         }
     }
 
+    private enum RefreshSchedule {
+        case idle
+        case waiting(id: UUID, task: Task<Void, Never>)
+        case checking(id: UUID, task: Task<Void, Never>)
+
+        func cancel() {
+            switch self {
+            case .idle: break
+            case .waiting(_, let task), .checking(_, let task): task.cancel()
+            }
+        }
+    }
+
+    private enum LoginState {
+        case observed(SMAppService.Status)
+        case failed(status: SMAppService.Status, message: String)
+
+        var status: SMAppService.Status {
+            switch self {
+            case .observed(let status), .failed(let status, _): status
+            }
+        }
+
+        var message: String? {
+            switch self {
+            case .observed(.requiresApproval): "Allow IP State in System Settings → General → Login Items."
+            case .observed: nil
+            case .failed(_, let message): message
+            }
+        }
+    }
+
     let ipv4: IPMonitor
     let ipv6: IPMonitor
     let preferences: Preferences
@@ -51,13 +92,14 @@ final class AppModel {
     @ObservationIgnored private let notificationOverride: NotificationService?
     @ObservationIgnored lazy var notifications = notificationOverride ?? NotificationService()
     let networkHealth: NetworkHealth
-    private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
-    private(set) var loginError: String?
+    private var loginState: LoginState
+    var launchAtLogin: Bool { loginState.status == .enabled }
+    var loginError: String? { loginState.message }
     private(set) var displayFamily: IPFamily = .ipv4
 
     @ObservationIgnored private let lifecycle: any AppLifecycleMonitoring
-    @ObservationIgnored private var refreshTasks: [IPFamily: Task<Void, Never>] = [:]
-    @ObservationIgnored private var timerTasks: [IPFamily: Task<Void, Never>] = [:]
+    @ObservationIgnored private let loginItem: any LoginItemAccess
+    @ObservationIgnored private var refreshSchedules: [IPFamily: RefreshSchedule] = [:]
     @ObservationIgnored private var recoveryState = RecoveryState.idle
     @ObservationIgnored private let connectionAlerts = AlertQueue()
     @ObservationIgnored private let ipAlerts = AlertQueue()
@@ -69,6 +111,7 @@ final class AppModel {
          networkHealth: NetworkHealth = NetworkHealth(), locationCache: IPLocationCache = IPLocationCache(),
          history: IPHistory = IPHistory(), notifications: NotificationService? = nil,
          lifecycle: any AppLifecycleMonitoring = SystemAppLifecycleMonitor(),
+         loginItem: any LoginItemAccess = SMAppService.mainApp,
          sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         ipv4 = IPMonitor(client: client, family: .ipv4, locationCache: locationCache)
         ipv6 = IPMonitor(client: client, family: .ipv6, locationCache: locationCache)
@@ -77,6 +120,8 @@ final class AppModel {
         self.history = history
         self.notificationOverride = notifications
         self.lifecycle = lifecycle
+        self.loginItem = loginItem
+        loginState = .observed(loginItem.status)
         self.sleep = sleep
         for family in IPFamily.allCases {
             addressMonitor(for: family).onAddressResolved = { [weak self] in
@@ -190,36 +235,41 @@ final class AppModel {
 
     private func refresh(_ family: IPFamily) {
         guard lifecycleState.allowsWork else { return }
-        timerTasks[family]?.cancel()
-        refreshTasks[family]?.cancel()
+        refreshSchedules[family]?.cancel()
+        refreshSchedules[family] = .idle
         let monitor = addressMonitor(for: family)
         guard !monitor.isOffline else { return }
-        refreshTasks[family] = Task { [weak self] in
-            guard let self else { return }
+        let id = UUID()
+        let task = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
             await monitor.refreshAddress()
             guard !Task.isCancelled else { return }
             displayFamily = .automatic(ipv4: ipv4, ipv6: ipv6, previous: displayFamily)
             await networkHealth.update(monitors: [ipv4, ipv6])
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  case .checking(let current, _) = refreshSchedules[family], current == id else { return }
+            refreshSchedules[family] = .idle
             scheduleNextCheck(for: family)
             scheduleRecoveryCheck()
         }
+        refreshSchedules[family] = .checking(id: id, task: task)
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
-            if enabled { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
-            loginError = SMAppService.mainApp.status == .requiresApproval
-                ? "Allow IP State in System Settings → General → Login Items."
-                : nil
+            if enabled { try loginItem.register() }
+            else { try loginItem.unregister() }
+            loginState = .observed(loginItem.status)
         } catch {
-            loginError = "Could not change launch at login: \(error.localizedDescription)"
+            loginState = .failed(status: loginItem.status,
+                                 message: "Could not change launch at login: \(error.localizedDescription)")
         }
-        syncLoginStatus()
     }
 
-    func syncLoginStatus() { launchAtLogin = SMAppService.mainApp.status == .enabled }
+    func syncLoginStatus() {
+        let status = loginItem.status
+        if status != loginState.status { loginState = .observed(status) }
+    }
 
     private func notifyConnectionChange(_ change: ConnectionChange) {
         guard preferences.notifyConnectionChanges, lifecycleState == .awake else { return }
@@ -261,25 +311,36 @@ final class AppModel {
     }
 
     private func scheduleNextCheck(for family: IPFamily) {
-        timerTasks[family]?.cancel()
+        // A running check uses the latest interval when it finishes.
+        if case .checking = refreshSchedules[family] { return }
+        refreshSchedules[family]?.cancel()
+        refreshSchedules[family] = .idle
         let monitor = addressMonitor(for: family)
         guard lifecycleState.allowsWork, !monitor.isOffline,
               let delay = preferences.interval.delay(afterFailures: monitor.failureCount) else { return }
-        timerTasks[family] = Task { [weak self, sleep] in
-            do { try await sleep(.seconds(delay)) }
-            catch { return }
-            guard !Task.isCancelled else { return }
-            self?.refresh(family)
+        let id = UUID()
+        let task = Task { [weak self, sleep] in
+            do {
+                try await sleep(.seconds(delay))
+                try Task.checkCancellation()
+            } catch {
+                if let self, case .waiting(let current, _) = refreshSchedules[family], current == id {
+                    refreshSchedules[family] = .idle
+                }
+                return
+            }
+            guard let self, case .waiting(let current, _) = refreshSchedules[family], current == id else { return }
+            refreshSchedules[family] = .idle
+            refresh(family)
         }
+        refreshSchedules[family] = .waiting(id: id, task: task)
     }
 
     private func cancelPendingWork() {
         networkHealth.cancelPendingCheck()
         cancelRecoveryCheck()
-        for task in timerTasks.values { task.cancel() }
-        for task in refreshTasks.values { task.cancel() }
-        timerTasks.removeAll()
-        refreshTasks.removeAll()
+        for schedule in refreshSchedules.values { schedule.cancel() }
+        refreshSchedules.removeAll()
     }
 
     private func scheduleRecoveryCheck() {

@@ -22,6 +22,16 @@ private final class SystemNotificationCenter: NotificationCenterAccess {
 
 @MainActor @Observable
 final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
+    private enum AuthorizationRequest {
+        case idle
+        case requesting(Task<Void, Never>)
+    }
+
+    private struct AuthorizationSnapshot {
+        let status: UNAuthorizationStatus
+        let revision: Int
+    }
+
     enum TestState: Equatable {
         case idle, sending, sent, permissionRequired, failed(String)
 
@@ -46,12 +56,15 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         content.sound = .default
         return content
     }
-    private(set) var authorization: UNAuthorizationStatus = .notDetermined
+    private var authorizationSnapshot = AuthorizationSnapshot(status: .notDetermined, revision: 0)
+    var authorization: UNAuthorizationStatus { authorizationSnapshot.status }
     private(set) var errorMessage: String?
     private(set) var testState = TestState.idle
     var testResult: String? { testState.message }
     var isSendingTest: Bool { testState == .sending }
     @ObservationIgnored private let center: any NotificationCenterAccess
+    @ObservationIgnored private var authorizationRequest = AuthorizationRequest.idle
+    @ObservationIgnored private var nextAuthorizationRevision = 0
 
     init(center: any NotificationCenterAccess = SystemNotificationCenter()) {
         self.center = center
@@ -60,19 +73,36 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func updateAuthorization() async {
-        authorization = await center.authorizationStatus()
+        nextAuthorizationRevision += 1
+        let revision = nextAuthorizationRevision
+        let status = await center.authorizationStatus()
+        guard revision > authorizationSnapshot.revision else { return }
+        authorizationSnapshot = AuthorizationSnapshot(status: status, revision: revision)
     }
 
     func requestAuthorizationIfNeeded() async {
-        await updateAuthorization()
-        guard !Task.isCancelled, authorization == .notDetermined else { return }
-        do {
-            try await center.requestAuthorization()
-            errorMessage = nil
-        } catch {
-            errorMessage = "Could not request notification permission: \(error.localizedDescription)"
+        guard !Task.isCancelled else { return }
+        if case .idle = authorizationRequest { await updateAuthorization() }
+        guard !Task.isCancelled else { return }
+        if case .requesting(let task) = authorizationRequest {
+            await task.value
+            return
         }
-        await updateAuthorization()
+        guard authorization == .notDetermined else { return }
+
+        // The system prompt is shared and can outlive any one caller.
+        let task = Task {
+            defer { authorizationRequest = .idle }
+            do {
+                try await center.requestAuthorization()
+                errorMessage = nil
+            } catch {
+                errorMessage = "Could not request notification permission: \(error.localizedDescription)"
+            }
+            await updateAuthorization()
+        }
+        authorizationRequest = .requesting(task)
+        await task.value
     }
 
     func send(_ change: IPChange, location: IPLocation?) async {

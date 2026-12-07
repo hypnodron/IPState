@@ -9,6 +9,46 @@ import IPStateCore
 struct NotificationServiceTests {
     private let change = IPChange(oldIP: "203.0.113.10", newIP: "203.0.113.20")
 
+    @Test func aTestAlertJoinsThePermissionRequestAlreadyInProgress() async throws {
+        let center = TestNotificationCenter()
+        center.status = .notDetermined
+        center.pauseAuthorization = true
+        let service = NotificationService(center: center)
+        let first = Task { await service.requestAuthorizationIfNeeded() }
+        defer { first.cancel(); center.resumeAuthorization() }
+        try #require(await eventually { center.authorizationWaiting })
+
+        let test = Task {
+            await service.sendTest(IPNotificationInfo(ip: "203.0.113.20", family: .ipv4, location: nil))
+        }
+        defer { test.cancel() }
+        try #require(await eventually { service.isSendingTest || !center.requests.isEmpty })
+        #expect(center.requests.isEmpty)
+        first.cancel()
+        center.resumeAuthorization()
+        try #require(await taskCompletes(test))
+        try #require(await taskCompletes(first))
+        #expect(center.authorizationRequests == 1)
+        #expect(center.requests.count == 1)
+        #expect(service.testState == .sent)
+    }
+
+    @Test func anOlderPermissionSnapshotCannotOverrideANewerDenial() async throws {
+        let center = TestNotificationCenter()
+        center.pauseStatus = true
+        let service = NotificationService(center: center)
+        let delivery = Task { await service.send(change, location: nil) }
+        defer { delivery.cancel(); center.resumeStatus() }
+        try #require(await eventually { center.statusWaiting })
+
+        center.status = .denied
+        await service.updateAuthorization()
+        center.resumeStatus(with: .authorized)
+        try #require(await taskCompletes(delivery))
+        #expect(service.authorization == .denied)
+        #expect(center.requests.isEmpty)
+    }
+
     @Test func aTestInProgressRejectsDuplicatesAndAFailedTestCanBeRetried() async throws {
         let center = TestNotificationCenter()
         center.pauseStatus = true

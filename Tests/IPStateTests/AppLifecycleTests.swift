@@ -1,12 +1,72 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import Testing
 import IPStateTestSupport
 import IPStateCore
 @testable import IPState
 
 @MainActor
+private final class TestLoginItem: LoginItemAccess {
+    var status: SMAppService.Status = .notRegistered
+    func register() throws { status = .requiresApproval }
+    func unregister() throws { status = .notRegistered }
+}
+
+@MainActor
 struct AppLifecycleTests {
+    @Test func systemApprovalReplacesThePendingLoginState() {
+        let loginItem = TestLoginItem()
+        let domain = "IPStateLoginTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let app = AppModel(preferences: Preferences(defaults: defaults), history: IPHistory(defaults: defaults),
+                           lifecycle: TestLifecycle(), loginItem: loginItem)
+        app.setLaunchAtLogin(true)
+        #expect(!app.launchAtLogin)
+        #expect(app.loginError?.contains("System Settings") == true)
+
+        loginItem.status = .enabled
+        app.syncLoginStatus()
+        #expect(app.launchAtLogin)
+        #expect(app.loginError == nil)
+
+        loginItem.status = .requiresApproval
+        app.syncLoginStatus()
+        #expect(!app.launchAtLogin)
+        #expect(app.loginError?.contains("System Settings") == true)
+    }
+    @Test func changingIntervalWhileAnAddressIsPendingOnlyReschedulesIdleFamilies() async throws {
+        try await withAppScenario { scenario in
+            let app = scenario.app
+            await scenario.client.setIP("203.0.113.20", blockAddress: true)
+            app.refresh()
+            try #require(await eventually { await scenario.client.isResolvingAddress })
+            try #require(await eventually { await scenario.sleeper.pendingCount == 1 })
+            app.preferences.interval = .tenSeconds
+            try #require(await eventually { await scenario.sleeper.remainingDelays.contains(.seconds(10)) })
+            #expect(await scenario.sleeper.remainingDelays == [.seconds(10)])
+
+            await scenario.client.completeAddress()
+            try #require(await eventually {
+                let delays = await scenario.sleeper.remainingDelays
+                return app.ipv4.ip == "203.0.113.20" && delays == [.seconds(10), .seconds(10)]
+            })
+        }
+    }
+
+    @Test func aSupersededRefreshDoesNotStartAnAddressRequest() async throws {
+        try await withAppScenario { scenario in
+            let app = scenario.app
+            let calls = await scenario.client.calls
+            await scenario.client.setIP("203.0.113.20")
+            app.refresh()
+            app.refresh()
+            try #require(await eventually { app.ipv4.ip == "203.0.113.20" })
+            #expect(await scenario.client.calls == calls + 1)
+        }
+    }
+
     @Test func platformMonitoringStartsOnceAndCannotRestartAfterStop() async throws {
         let center = NotificationCenter()
         let lifecycle = SystemAppLifecycleMonitor(center: center)
