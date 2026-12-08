@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.3 — Installer icon
+
+- Give the mounted disk image the standard macOS drive icon with the IP State globe badge.
+
 ## 1.0.2 — Refresh and recovery reliability
 
 - Refresh both IP addresses as soon as a probe confirms recovery during a retry wait.
