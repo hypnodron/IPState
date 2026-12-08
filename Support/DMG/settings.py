@@ -6,6 +6,7 @@ filesystem = "HFS+"
 files = [str(app)]
 symlinks = {"Applications": "/Applications"}
 background = defines["background"]
+icon = defines["icon"]
 # Reserve space for Finder chrome, which can follow the user's global preferences.
 window_rect = ((180, 180), (640, 552))
 default_view = "icon-view"
@@ -18,6 +19,3 @@ show_toolbar = False
 show_pathbar = False
 show_sidebar = False
 show_icon_preview = False
-icon_file = app / "Contents/Resources/AppIcon.icns"
-if icon_file.exists():
-    icon = str(icon_file)

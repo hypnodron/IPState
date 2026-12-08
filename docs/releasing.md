@@ -17,7 +17,8 @@ Packaging builds a universal `arm64`/`x86_64` executable, compiles the modern ic
 It includes both app and Sparkle licenses and embeds Sparkle's framework and helpers.
 It creates a ZIP, a DMG, and a separate `.sha256` file for each download in `build/release/`.
 The DMG contains the app and an `/Applications` shortcut. App updates continue to use the signed ZIP.
-Its background and Finder layout come from `Support/DMG/`.
+Its background, mounted volume icon, and Finder layout come from `Support/DMG/`.
+Finder uses its standard file type icons for direct DMG and ZIP downloads.
 Packaging installs hash-pinned build tools from `Scripts/requirements-dmg.txt` into `.build/dmg-venv/`.
 Download names contain the version from `Support/Info.plist`.
 

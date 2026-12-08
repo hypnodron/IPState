@@ -34,9 +34,11 @@ trap cleanup EXIT
 export CLANG_MODULE_CACHE_PATH="$project_dir/.build/clang-cache"
 xcrun swift -module-cache-path "$project_dir/.build/dmg-swift-cache" \
     "$project_dir/Support/DMG/background.swift" "$temporary/background.tiff"
+xcrun swift -module-cache-path "$project_dir/.build/dmg-swift-cache" \
+    "$project_dir/Support/DMG/volume-icon.swift" "$app_dir/Contents/Resources/AppIcon.icns" "$temporary/volume.icns"
 TMPDIR="$temporary" "$environment_dir/bin/python3" -m dmgbuild \
     -s "$project_dir/Support/DMG/settings.py" -D "app=$app_dir" \
-    -D "background=$temporary/background.tiff" 'IP State' "$temporary/image.dmg"
+    -D "background=$temporary/background.tiff" -D "icon=$temporary/volume.icns" 'IP State' "$temporary/image.dmg"
 /usr/bin/hdiutil verify "$temporary/image.dmg"
 mv -f "$temporary/image.dmg" "$destination"
 printf '%s\n' "$destination"

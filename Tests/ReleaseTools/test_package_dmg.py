@@ -30,6 +30,10 @@ class DiskImageTests(unittest.TestCase):
         resources = app / "Contents/Resources"
         resources.mkdir()
         (resources / "payload.txt").write_text("App resources survive packaging.")
+        app_icon = resources / "AppIcon.icns"
+        subprocess.run(["/usr/bin/sips", "-s", "format", "icns", "-z", "128", "128",
+                        str(ROOT / "Support/AppIcon.icon/Assets/Globe-Bright.png"), "--out", str(app_icon)],
+                       check=True, capture_output=True, timeout=10)
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
             CFBundleIdentifier="com.example.DMGTest", CFBundleExecutable="IPState",
             CFBundlePackageType="APPL")))
@@ -59,6 +63,14 @@ class DiskImageTests(unittest.TestCase):
         packaged = mount / "IP State.app"
         self.assertEqual((packaged / "Contents/Resources/payload.txt").read_text(),
                          "App resources survive packaging.")
+        self.assertEqual((packaged / "Contents/Resources/AppIcon.icns").read_bytes(), app_icon.read_bytes())
+        volume_icon = (mount / ".VolumeIcon.icns").read_bytes()
+        self.assertNotEqual(volume_icon, app_icon.read_bytes())
+        self.assertEqual(volume_icon[:4], b"icns")
+        self.assertEqual(int.from_bytes(volume_icon[4:8], "big"), len(volume_icon))
+        finder_info = bytes.fromhex(subprocess.check_output(
+            ["/usr/bin/xattr", "-px", "com.apple.FinderInfo", str(mount)], text=True, timeout=10))
+        self.assertTrue(int.from_bytes(finder_info[8:10], "big") & 0x0400)
         self.assertEqual((packaged / "Contents/MacOS/IPState").stat().st_mode & 0o777, 0o755)
         self.assertEqual(os.readlink(packaged / "Contents/Frameworks/Example.framework/Versions/Current"), "A")
         self.assertEqual((packaged / "Contents/Frameworks/Example.framework/Versions/Current/Example").read_bytes(),
