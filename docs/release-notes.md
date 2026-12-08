@@ -1,16 +1,17 @@
-## 💿 IP State 1.0.1
+## IP State 1.0.2
 
-**Your public IP, at a glance.** This release adds a DMG download for drag-and-drop installation.
+This update improves refresh reliability when you switch VPNs or reconnect.
 
-### ✨ What's new
+### ✨ What’s changed
 
-- Add a styled universal DMG with an installation arrow, **IP State.app**, and an **Applications** shortcut.
-- Offer SHA-256 checksums for both downloads.
-- Keep the signed ZIP for automatic app updates.
+- Refresh both IP addresses immediately when a probe confirms recovery during a retry wait.
+- Keep old network results from overriding a new connection. Overlapping refreshes preserve location lookups for the current IP.
+- Handle pending notifications and permission requests consistently when settings change or the app quits.
+- Finish interrupted history trims on startup so raising the limit cannot bring back older entries.
 
 ### ⬇️ Install or update
 
-Download **IPState-1.0.1-universal-macos.dmg**. Open it and drag **IP State.app** onto **Applications**.
+Download **IPState-1.0.2-universal-macos.dmg**. Open it and drag **IP State.app** onto **Applications**.
 Eject the disk image, then open **IP State** from Applications.
 You can also download the ZIP, extract it, and move the app into Applications.
 Both downloads support Apple silicon and Intel and require macOS 14 or later.

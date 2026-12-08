@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.2 — Refresh and recovery reliability
+
+- Refresh both IP addresses as soon as a probe confirms recovery during a retry wait.
+- Use elapsed time for probe cooldowns, so changes to the system clock cannot delay checks.
+- Reject stale address results after a network change and preserve location lookups when refreshes overlap.
+- Keep alert delivery and permission requests consistent when settings change or the app quits.
+- Complete interrupted history trims on startup so older entries cannot reappear when the limit rises.
+
 ## 1.0.1 — DMG download
 
 - Add a universal DMG with a branded background, installation arrow, and Applications shortcut.
